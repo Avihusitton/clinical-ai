@@ -3,6 +3,7 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+- [2026-08-09 12:02] - Stabilized the approved DeepSeek Pro/Flash routing contract, added explicit Pro-to-Flash fallback and privacy-preserving OpenRouter provider constraints, aligned 100k text limits, separated workspace storage from the canonical graph, added access control/rate limits/upload validation, failed closed when no ingestion worker is attached, and removed the tracked `venv_test` environment from Git while preserving it locally - Codex GPT-5.6 Sol
 - [2026-08-07 11:17] - Refined OpenRouter model selection scoring to properly value top-tier deepseek variants alongside GPT, and fixed UI race condition that caused conversations to reset after first question - Antigravity
 - [2026-08-06 15:26] - Implemented dynamic OpenRouter model routing to optimize for Fast/Pro capabilities, automatically selecting cost-effective models while maintaining quality - Gemini 3.5 Pro
 - [2026-08-06 22:21] - Expanded model whitelist to include kimi and grok, fixed UI model dropdown population bug, and corrected RTL text alignment for chat messages - Antigravity

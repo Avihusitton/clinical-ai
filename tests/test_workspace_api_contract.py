@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from conversation_store import LocalConversationStore
 from local_qa_app import LocalQaRequestHandler
+from model_router import ModelRouter
 
 
 class FakeRetriever:
@@ -92,6 +93,8 @@ class WorkspaceApiContractTests(unittest.TestCase):
             retriever = FakeRetriever()
             ai_service = self.ai_service
             workspace_store = self.store
+            model_router = ModelRouter()
+            access_token = ""
 
         self.builder_patch = patch(
             "local_qa_app.build_ai_service_from_environment",
@@ -119,12 +122,14 @@ class WorkspaceApiContractTests(unittest.TestCase):
         method: str,
         path: str,
         payload: dict | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, dict]:
         data = None
         headers: dict[str, str] = {}
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
+        headers.update(extra_headers or {})
         request = urllib.request.Request(
             self.base_url + path,
             data=data,
@@ -133,7 +138,11 @@ class WorkspaceApiContractTests(unittest.TestCase):
         )
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
-                return response.status, json.loads(response.read().decode("utf-8"))
+                raw = response.read().decode("utf-8")
+                if path == "/api/ask":
+                    messages = [json.loads(line) for line in raw.splitlines() if line.strip()]
+                    return response.status, messages[-1]
+                return response.status, json.loads(raw)
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
@@ -171,6 +180,34 @@ class WorkspaceApiContractTests(unittest.TestCase):
             [(created["id"], "סביבת עבודה א")],
             [(t["id"], t["name"]) for t in body["therapists"]],
         )
+
+    def test_access_token_blocks_unauthenticated_requests(self) -> None:
+        handler = self.server.RequestHandlerClass
+        handler.access_token = "a" * 24
+        try:
+            denied_status, denied_body = self.request("GET", "/api/health")
+            allowed_status, allowed_body = self.request(
+                "GET",
+                "/api/health",
+                extra_headers={"Authorization": f"Bearer {'a' * 24}"},
+            )
+        finally:
+            handler.access_token = ""
+
+        self.assertEqual(401, denied_status)
+        self.assertEqual("authentication_required", denied_body["status"])
+        self.assertEqual(200, allowed_status)
+        self.assertEqual("ok", allowed_body["status"])
+
+    def test_inbox_processing_fails_closed_without_an_ingestion_worker(self) -> None:
+        status, body = self.request(
+            "POST",
+            "/api/inbox/process",
+            {"files": [{"filename": "material-example.txt", "order": 1}]},
+        )
+
+        self.assertEqual(503, status)
+        self.assertEqual("processing_unavailable", body["status"])
 
     def test_conversations_are_created_and_isolated_between_profiles(self) -> None:
         first_t = self.create_therapist("מטפל א")
@@ -281,6 +318,31 @@ class WorkspaceApiContractTests(unittest.TestCase):
         self.assertEqual(
             "סיכום מעודכן של התרחיש הלימודי.",
             saved["summary"],
+        )
+
+    def test_automatic_routing_defaults_to_pro_regardless_of_question_length(self) -> None:
+        therapist = self.create_therapist("Routing therapist")
+        patient = self.create_patient(therapist["id"], "Routing patient")
+        conversation = self.create_conversation(therapist["id"], patient["id"])
+
+        status, _body = self.request(
+            "POST",
+            "/api/ask",
+            {
+                "therapist_id": therapist["id"],
+                "patient_id": patient["id"],
+                "conversation_id": conversation["id"],
+                "question": "short",
+                "confirmed_no_patient_data": True,
+                "use_ai": True,
+                "auto_route": True,
+            },
+        )
+
+        self.assertEqual(200, status)
+        self.assertEqual(
+            "deepseek/deepseek-v4-pro",
+            self.ai_service.calls[-1]["requested_model"],
         )
 
 

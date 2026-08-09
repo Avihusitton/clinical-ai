@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import os
 import re
+import threading
 import time
+from collections import defaultdict, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from ai_assisted_answer import (
@@ -26,10 +30,11 @@ from clinical_workspace_ui import render_workspace_html
 from conversation_store import (
     ConversationNotFound,
     LocalConversationStore,
+    MAX_MESSAGE_CHARS,
     Neo4jConversationStore,
     PatientNotFound,
 )
-from model_router import ModelRouter
+from model_router import ModelRouter, is_approved_model
 
 
 _EMAIL_PATTERN = re.compile(r"\b[^@\s]+@[^@\s]+\.[^@\s]+\b")
@@ -49,6 +54,70 @@ _ALLOWED_NEO4J_SETTINGS = {
 DEFAULT_WORKSPACE_PATH = (
     Path(__file__).with_name("out") / "local_runtime" / "conversation_workspace.json"
 )
+MAX_UPLOAD_REQUEST_BYTES = 25 * 1024 * 1024
+MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024
+MAX_UPLOAD_FILES = 10
+
+
+def _env_true(value: str | None) -> bool:
+    return str(value or "").strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _is_loopback_host(host: str) -> bool:
+    return str(host or "").strip().casefold() in {
+        "127.0.0.1",
+        "::1",
+        "localhost",
+    }
+
+
+def _validated_access_token(host: str) -> str:
+    token = str(os.getenv("CLINICAL_AI_ACCESS_TOKEN") or "").strip()
+    require_auth = _env_true(os.getenv("CLINICAL_AI_REQUIRE_AUTH")) or not _is_loopback_host(host)
+    if require_auth and len(token) < 24:
+        raise RuntimeError(
+            "CLINICAL_AI_ACCESS_TOKEN with at least 24 characters is required outside loopback"
+        )
+    return token
+
+
+class RequestRateLimiter:
+    def __init__(self, *, limit: int, window_seconds: float = 60.0):
+        self.limit = max(1, int(limit))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self._events: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, *, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else float(now)
+        cutoff = current - self.window_seconds
+        with self._lock:
+            events = self._events[key]
+            while events and events[0] <= cutoff:
+                events.popleft()
+            if len(events) >= self.limit:
+                return False
+            events.append(current)
+            return True
+
+
+def _valid_uploaded_file(filename: str, data: bytes) -> bool:
+    suffix = Path(filename).suffix.casefold()
+    if not data or len(data) > MAX_UPLOAD_FILE_BYTES:
+        return False
+    if suffix == ".pdf":
+        return data.startswith(b"%PDF-")
+    if suffix == ".docx":
+        return data.startswith(b"PK\x03\x04")
+    if suffix == ".doc":
+        return data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if suffix == ".txt":
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return True
+    return False
 
 
 def _contains_direct_identifier(text: str) -> bool:
@@ -91,8 +160,12 @@ def _build_retrieval_question(
         if message.get("role") == "user"
         and str(message.get("content") or "").strip()
     ][-3:]
-    parts = [*recent_user_updates, question]
-    return "\n".join(parts)[-5000:]
+    current_question = str(question or "").strip()
+    history_text = "\n".join(recent_user_updates)
+    remaining = max(0, MAX_MESSAGE_CHARS - len(current_question) - 1)
+    if history_text and remaining:
+        return f"{history_text[-remaining:]}\n{current_question}"
+    return current_question[-MAX_MESSAGE_CHARS:]
 
 
 def handle_ask(
@@ -114,6 +187,17 @@ def handle_ask(
             ),
         }
     question = str(payload.get("question") or "").strip()
+    if not question:
+        return HTTPStatus.BAD_REQUEST, {
+            "status": "missing_question",
+            "answer_text": "Question is required.",
+        }
+    if len(question) > MAX_MESSAGE_CHARS:
+        return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {
+            "status": "question_too_long",
+            "max_characters": MAX_MESSAGE_CHARS,
+            "answer_text": "Question exceeds the supported length.",
+        }
     if _contains_direct_identifier(question):
         return HTTPStatus.BAD_REQUEST, {
             "status": "identifier_detected",
@@ -121,6 +205,12 @@ def handle_ask(
                 "השאלה נחסמה משום שנמצא בה פרט מזהה אפשרי. "
                 "יש להסיר פרטים על אנשים ולשאול רק על מושגי השיטה."
             ),
+        }
+    requested_model = str(payload.get("ai_model") or "").strip()
+    if payload.get("use_ai") is True and requested_model and not is_approved_model(requested_model):
+        return HTTPStatus.BAD_REQUEST, {
+            "status": "model_not_approved",
+            "answer_text": "The requested AI model is not approved.",
         }
     retrieval_question = (
         _build_retrieval_question(question, conversation_history)
@@ -141,7 +231,7 @@ def handle_ask(
         result = service.enhance(
             question,
             result,
-            requested_model=str(payload.get("ai_model") or ""),
+            requested_model=requested_model,
             conversation_history=conversation_history,
             conversation_summary=conversation_summary,
         )
@@ -225,42 +315,33 @@ def build_retriever_from_environment() -> CanonicalLocalRetriever:
     return CanonicalLocalRetriever(executor)
 
 
-def build_workspace_store() -> Neo4jConversationStore:
-    file_settings: dict[str, str] = {}
-    env_path = Path(__file__).with_name(".env")
-    if env_path.exists():
-        file_settings = _parse_neo4j_env_lines(
-            env_path.read_text(encoding="utf-8").splitlines()
-        )
-    username = (
-        os.getenv("NEO4J_USER")
-        or os.getenv("NEO4J_USERNAME")
-        or file_settings.get("NEO4J_USER")
-        or "neo4j"
-    )
-    password = (os.getenv("NEO4J_PASSWORD") or file_settings.get("NEO4J_PASSWORD", "")).strip()
-    bolt_uri = (
-        os.getenv("NEO4J_URI") 
-        or file_settings.get("NEO4J_URI")
-    )
-    database = (
-        os.getenv("NEO4J_DATABASE")
-        or file_settings.get("NEO4J_DATABASE")
-        or None
-    )
-    
-    if not bolt_uri:
-        # Fallback to local if no neo4j is configured, though Neo4j is expected
-        configured_path = os.getenv("CLINICAL_AI_WORKSPACE_PATH", "").strip()
+def build_workspace_store() -> LocalConversationStore | Neo4jConversationStore:
+    """Use local storage unless a distinct workspace database is explicit."""
+    backend = str(os.getenv("CLINICAL_AI_WORKSPACE_BACKEND") or "local").strip().casefold()
+    configured_path = str(os.getenv("CLINICAL_AI_WORKSPACE_PATH") or "").strip()
+    if backend == "local":
         return LocalConversationStore(
             Path(configured_path) if configured_path else DEFAULT_WORKSPACE_PATH
         )
-        
+    if backend != "neo4j":
+        raise RuntimeError("CLINICAL_AI_WORKSPACE_BACKEND must be local or neo4j")
+
+    uri = str(os.getenv("CLINICAL_AI_WORKSPACE_NEO4J_URI") or "").strip()
+    username = str(os.getenv("CLINICAL_AI_WORKSPACE_NEO4J_USER") or "").strip()
+    password = str(os.getenv("CLINICAL_AI_WORKSPACE_NEO4J_PASSWORD") or "").strip()
+    database = str(os.getenv("CLINICAL_AI_WORKSPACE_NEO4J_DATABASE") or "").strip()
+    if not all((uri, username, password, database)):
+        raise RuntimeError("Dedicated workspace Neo4j settings are incomplete")
+
+    knowledge_uri = str(os.getenv("NEO4J_URI") or "").strip()
+    knowledge_database = str(os.getenv("NEO4J_DATABASE") or "neo4j").strip()
+    if uri == knowledge_uri and database == knowledge_database:
+        raise RuntimeError("Workspace storage must not use the canonical knowledge database")
     return Neo4jConversationStore(
-        uri=bolt_uri,
+        uri=uri,
         username=username,
         password=password,
-        database=database
+        database=database,
     )
 
 
@@ -269,7 +350,50 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
     ai_service: AiAssistedAnswerService
     workspace_store: LocalConversationStore | Neo4jConversationStore
     model_router: ModelRouter
+    access_token = ""
+    request_rate_limiter = RequestRateLimiter(limit=120)
+    ai_rate_limiter = RequestRateLimiter(limit=10)
     server_version = "ClinicalAiLocalQa/1.0"
+
+    def _is_authorized(self) -> bool:
+        expected = type(self).access_token
+        if not expected:
+            return True
+        header = str(self.headers.get("Authorization") or "").strip()
+        supplied = ""
+        if header.startswith("Bearer "):
+            supplied = header[7:].strip()
+        elif header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
+                _username, supplied = decoded.split(":", 1)
+            except (ValueError, UnicodeDecodeError):
+                supplied = ""
+        return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+    def _send_unauthorized(self) -> None:
+        body = json.dumps({"status": "authentication_required"}).encode("utf-8")
+        self.send_response(HTTPStatus.UNAUTHORIZED)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("WWW-Authenticate", 'Basic realm="Clinical AI", charset="UTF-8"')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _guard_request(self, *, ai_request: bool = False) -> bool:
+        if not self._is_authorized():
+            self._send_unauthorized()
+            return False
+        client = str(self.client_address[0] if self.client_address else "unknown")
+        limiter = self.ai_rate_limiter if ai_request else self.request_rate_limiter
+        if not limiter.allow(client):
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"status": "rate_limited"},
+            )
+            return False
+        return True
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -289,7 +413,7 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
             raise ValueError('No boundary')
         boundary = boundary_match.group(1).encode()
         length = int(self.headers.get('Content-Length', '0'))
-        if length <= 0 or length > 500 * 1024 * 1024:  # 500MB limit
+        if length <= 0 or length > MAX_UPLOAD_REQUEST_BYTES:
             raise ValueError('Invalid content length for upload')
         body = self.rfile.read(length)
         
@@ -321,6 +445,8 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
                     'filename': filename_match.group(1),
                     'data': file_data
                 })
+                if len(files) > MAX_UPLOAD_FILES:
+                    raise ValueError('Too many files')
         return files, order
 
     def _read_json_payload(self) -> dict[str, Any]:
@@ -333,6 +459,8 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
         return payload
 
     def do_GET(self) -> None:
+        if not self._guard_request():
+            return
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         if parsed.path == "/":
@@ -486,6 +614,8 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if not self._guard_request(ai_request=parsed.path == "/api/ask"):
+            return
         post_patients_match = re.match(r"^/api/therapists/([^/]+)/patients$", parsed.path)
         post_conversations_match = re.match(r"^/api/therapists/([^/]+)/patients/([^/]+)/conversations$", parsed.path)
         
@@ -506,6 +636,16 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"status": "invalid_request", "answer_text": str(e)})
                 return
             
+            if not files or any(
+                not _valid_uploaded_file(str(item.get("filename") or ""), item.get("data") or b"")
+                for item in files
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"status": "invalid_upload"},
+                )
+                return
+
             import uuid
             inbox_dir = Path("docs_inbox")
             os.makedirs(inbox_dir, exist_ok=True)
@@ -525,9 +665,6 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
                 ext = ""
                 if '.' in orig_name:
                     ext = "." + orig_name.rsplit('.', 1)[-1].lower()
-                
-                if ext not in {'.pdf', '.docx', '.doc', '.txt'}:
-                    continue
                 
                 material_id = str(uuid.uuid4())
                 file_name = f"material_{material_id}{ext}"
@@ -629,10 +766,16 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/intake":
-            content_text = payload.get("content")
+            content_text = str(payload.get("content") or "")
             order = payload.get("order", 1)
             if not content_text:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"status": "missing_content"})
+                return
+            if len(content_text) > MAX_MESSAGE_CHARS:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"status": "content_too_long", "max_characters": MAX_MESSAGE_CHARS},
+                )
                 return
             
             import uuid
@@ -663,60 +806,22 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
                     "status": "pending"
                 }, f, ensure_ascii=False, indent=2)
                 
-            # Trigger background processing for text paste
-            pipeline_trigger.set()
-                
-            self._send_json(HTTPStatus.CREATED, {"status": "created", "id": material_id})
+            self._send_json(
+                HTTPStatus.CREATED,
+                {"status": "queued", "id": material_id},
+            )
             return
 
         if parsed.path == "/api/inbox/process":
-            files = payload.get("files", [])
-            inbox_dir = Path("docs_inbox")
-            processed = 0
-            for item in files:
-                filename = item.get("filename")
-                order = item.get("order", 1)
-                if not filename:
-                    continue
-                file_path = inbox_dir / filename
-                if not file_path.exists():
-                    continue
-                
-                meta_name = filename.rsplit('.', 1)[0] + ".meta.json"
-                meta_path = inbox_dir / meta_name
-                
-                authority = "UNKNOWN"
-                if order == 1:
-                    authority = "METHOD_PRIMARY"
-                elif order == 2:
-                    authority = "SECONDARY_INTERPRETIVE"
-                elif order == 3:
-                    authority = "UNVERIFIED"
-                
-                meta_data = {}
-                if meta_path.exists():
-                    try:
-                        with open(meta_path, "r", encoding="utf-8") as f:
-                            meta_data = json.load(f)
-                    except Exception:
-                        pass
-                
-                meta_data["order"] = order
-                meta_data["authority"] = authority
-                if "status" not in meta_data:
-                    meta_data["status"] = "pending"
-                if "id" not in meta_data:
-                    meta_data["id"] = filename.split('_')[1].split('.')[0] if '_' in filename else "unknown"
-                
-                with open(meta_path, "w", encoding="utf-8") as f:
-                    json.dump(meta_data, f, ensure_ascii=False, indent=2)
-                processed += 1
-            
-            # Trigger background processing for the selected files
-            if processed > 0:
-                pipeline_trigger.set()
-            
-            self._send_json(HTTPStatus.OK, {"status": "ok", "processed": processed})
+            # No active ingestion worker is attached to this local workspace.
+            # Fail closed instead of claiming that protected graph processing ran.
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "status": "processing_unavailable",
+                    "answer_text": "The ingestion worker is not enabled in this workspace.",
+                },
+            )
             return
 
         therapist_id = str(payload.get("therapist_id") or "")
@@ -743,21 +848,12 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
             type(self).ai_service = build_ai_service_from_environment()
             
             if payload.get("auto_route") is True:
-                auto_category = "pro"
-                # Route to fast only if there is a short question and very little history
-                question_text = str(payload.get("question") or "").strip()
-                history = list(conversation.get("messages") or []) if conversation else []
-                if len(question_text) < 150 and len(history) < 2:
-                    auto_category = "fast"
-                payload["ai_model"] = self.model_router.get_model_id(auto_category)
+                payload["ai_model"] = self.model_router.get_model_id("pro")
                 
         if parsed.path == "/api/ask":
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
-            if "Origin" in self.headers:
-                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
-                self.send_header("Access-Control-Allow-Credentials", "true")
             self.end_headers()
 
             def progress_callback(msg: str) -> None:
@@ -864,6 +960,8 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
 
     def do_DELETE(self) -> None:
+        if not self._guard_request():
+            return
         parsed = urlparse(self.path)
         delete_therapist_match = re.match(r"^/api/therapists/([^/]+)$", parsed.path)
         
@@ -894,6 +992,8 @@ class LocalQaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
 
     def do_PUT(self) -> None:
+        if not self._guard_request():
+            return
         parsed = urlparse(self.path)
         put_therapist_match = re.match(r"^/api/therapists/([^/]+)$", parsed.path)
         put_patient_match = re.match(r"^/api/therapists/([^/]+)/patients/([^/]+)$", parsed.path)
@@ -953,11 +1053,16 @@ def main() -> None:
     # Support standard PaaS environments (like Render) which inject PORT
     host = os.getenv("LOCAL_QA_HOST", "0.0.0.0" if os.getenv("PORT") else "127.0.0.1")
     port = int(os.getenv("LOCAL_QA_PORT", os.getenv("PORT", "8765")))
+    LocalQaRequestHandler.access_token = _validated_access_token(host)
     LocalQaRequestHandler.retriever = build_retriever_from_environment()
     LocalQaRequestHandler.ai_service = build_ai_service_from_environment()
     LocalQaRequestHandler.workspace_store = build_workspace_store()
     
-    router = ModelRouter()
+    router = ModelRouter(
+        allow_network_refresh=_env_true(
+            os.getenv("CLINICAL_AI_REFRESH_MODEL_CATALOG")
+        )
+    )
     router.start_background_refresh()
     LocalQaRequestHandler.model_router = router
     

@@ -22,10 +22,12 @@ data/backups/
 data/content_hashes.json
 
 __pycache__/
+.pytest_cache/
 *.pyc
 
 # סביבות וירטואליות
 venv/
+venv_test/
 env/
 .venv/
 pip-log.txt

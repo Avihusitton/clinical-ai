@@ -218,6 +218,8 @@ class AiAssistedAnswerTests(unittest.TestCase):
         self.assertEqual(
             "deny", captured["payload"]["provider"]["data_collection"]
         )
+        self.assertTrue(captured["payload"]["provider"]["zdr"])
+        self.assertTrue(captured["payload"]["provider"]["require_parameters"])
         self.assertEqual(
             "deepseek/deepseek-v4-flash", captured["payload"]["model"]
         )
@@ -243,6 +245,23 @@ class AiAssistedAnswerTests(unittest.TestCase):
         )
 
         self.assertEqual("deepseek/deepseek-v4-pro", captured["model"])
+
+    def test_openrouter_rejects_non_allowlisted_model_before_request(self):
+        provider = OpenRouterProvider(
+            api_key="secret-value",
+            model="deepseek/deepseek-v4-pro",
+            post_json=lambda **_kwargs: self.fail("request must not be sent"),
+        )
+
+        with self.assertRaises(AiProviderError) as raised:
+            provider.generate(
+                system_prompt="system",
+                user_prompt="user",
+                max_completion_tokens=100,
+                model="unknown/free-model",
+            )
+
+        self.assertEqual("model_not_approved", raised.exception.safe_code)
 
     def test_history_clarification_and_usage_are_returned_without_card_ids(self):
         provider = MetadataProvider()

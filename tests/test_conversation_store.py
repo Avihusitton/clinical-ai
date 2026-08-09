@@ -8,6 +8,7 @@ from pathlib import Path
 from conversation_store import (
     ConversationNotFound,
     LocalConversationStore,
+    MAX_MESSAGE_CHARS,
 )
 
 
@@ -23,7 +24,9 @@ class LocalConversationStoreTests(unittest.TestCase):
     def test_users_and_conversations_persist_locally(self):
         therapist = self.store.create_therapist("Therapist One")
         patient = self.store.create_patient(therapist["id"], "Patient One")
-        conversation = self.store.create_conversation(therapist["id"], patient["id"], "First case")
+        conversation = self.store.create_conversation(
+            therapist_id=therapist["id"], patient_id=patient["id"], title="First case"
+        )
         self.store.append_message(
             therapist_id=therapist["id"],
             patient_id=patient["id"],
@@ -51,7 +54,9 @@ class LocalConversationStoreTests(unittest.TestCase):
         first_p = self.store.create_patient(first_t["id"], "First P")
         second_t = self.store.create_therapist("Second T")
         second_p = self.store.create_patient(second_t["id"], "Second P")
-        conversation = self.store.create_conversation(first_t["id"], first_p["id"], "Private")
+        conversation = self.store.create_conversation(
+            therapist_id=first_t["id"], patient_id=first_p["id"], title="Private"
+        )
 
         with self.assertRaises(ConversationNotFound):
             self.store.get_conversation(second_t["id"], second_p["id"], conversation["id"])
@@ -64,7 +69,9 @@ class LocalConversationStoreTests(unittest.TestCase):
     def test_message_metadata_tracks_cost_and_generation_time(self):
         therapist = self.store.create_therapist("Therapist")
         patient = self.store.create_patient(therapist["id"], "Patient")
-        conversation = self.store.create_conversation(therapist["id"], patient["id"], "Case")
+        conversation = self.store.create_conversation(
+            therapist_id=therapist["id"], patient_id=patient["id"], title="Case"
+        )
 
         message = self.store.append_message(
             therapist_id=therapist["id"],
@@ -85,7 +92,9 @@ class LocalConversationStoreTests(unittest.TestCase):
     def test_first_question_can_replace_default_conversation_title(self):
         therapist = self.store.create_therapist("Therapist")
         patient = self.store.create_patient(therapist["id"], "Patient")
-        conversation = self.store.create_conversation(therapist["id"], patient["id"])
+        conversation = self.store.create_conversation(
+            therapist_id=therapist["id"], patient_id=patient["id"]
+        )
 
         renamed = self.store.set_title_from_first_question(
             therapist_id=therapist["id"],
@@ -96,6 +105,31 @@ class LocalConversationStoreTests(unittest.TestCase):
 
         self.assertNotEqual("שיחה חדשה", renamed["title"])
         self.assertLessEqual(len(renamed["title"]), 60)
+
+    def test_message_limit_matches_the_100k_ui_contract(self):
+        therapist = self.store.create_therapist("Therapist")
+        patient = self.store.create_patient(therapist["id"], "Patient")
+        conversation = self.store.create_conversation(
+            therapist_id=therapist["id"], patient_id=patient["id"]
+        )
+
+        message = self.store.append_message(
+            therapist_id=therapist["id"],
+            patient_id=patient["id"],
+            conversation_id=conversation["id"],
+            role="user",
+            content="x" * MAX_MESSAGE_CHARS,
+        )
+
+        self.assertEqual(MAX_MESSAGE_CHARS, len(message["content"]))
+        with self.assertRaises(ValueError):
+            self.store.append_message(
+                therapist_id=therapist["id"],
+                patient_id=patient["id"],
+                conversation_id=conversation["id"],
+                role="user",
+                content="x" * (MAX_MESSAGE_CHARS + 1),
+            )
 
 
 if __name__ == "__main__":

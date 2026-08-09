@@ -2244,7 +2244,33 @@ def render_workspace_html() -> str:
       const dropZone = byId('intakeDropZone');
       const fileInput = byId('intakeFileInput');
       const fileListEl = byId('intakeFileList');
+      const maxIntakeFiles = 10;
+      const maxIntakeFileBytes = 20 * 1024 * 1024;
+      const maxIntakeTotalBytes = 24 * 1024 * 1024;
+      const allowedIntakeExtensions = new Set(['pdf', 'doc', 'docx', 'txt']);
       let intakeFiles = [];
+
+      function addIntakeFiles(candidates) {
+        const valid = Array.from(candidates).filter(file => {
+          const extension = file.name.split('.').pop().toLowerCase();
+          return allowedIntakeExtensions.has(extension) && file.size <= maxIntakeFileBytes;
+        });
+        const availableSlots = Math.max(0, maxIntakeFiles - intakeFiles.length);
+        const accepted = valid.slice(0, availableSlots);
+        const currentBytes = intakeFiles.reduce((sum, file) => sum + file.size, 0);
+        const withinTotalLimit = [];
+        let totalBytes = currentBytes;
+        accepted.forEach(file => {
+          if (totalBytes + file.size <= maxIntakeTotalBytes) {
+            withinTotalLimit.push(file);
+            totalBytes += file.size;
+          }
+        });
+        intakeFiles.push(...withinTotalLimit);
+        if (withinTotalLimit.length !== candidates.length) {
+          showToast("ניתן להעלות עד 10 קבצים, עד 20MB לקובץ ועד 24MB בסך הכול, בפורמטים PDF, DOC, DOCX או TXT.");
+        }
+      }
 
       function renderIntakeFiles() {
         fileListEl.innerHTML = '';
@@ -2285,7 +2311,7 @@ def render_workspace_html() -> str:
               item.file(file => {
                 const ext = file.name.split('.').pop().toLowerCase();
                 if (['pdf', 'doc', 'docx', 'txt'].includes(ext)) {
-                  intakeFiles.push(file);
+                  addIntakeFiles([file]);
                 }
                 resolve();
               });
@@ -2324,13 +2350,13 @@ def render_workspace_html() -> str:
           await processDropItems(e.dataTransfer.items);
           setBusy(false);
         } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-          intakeFiles.push(...Array.from(e.dataTransfer.files).filter(f => ['pdf', 'doc', 'docx', 'txt'].includes(f.name.split('.').pop().toLowerCase())));
+          addIntakeFiles(e.dataTransfer.files);
           renderIntakeFiles();
         }
       });
       fileInput.addEventListener('change', (e) => {
         if (e.target.files && e.target.files.length > 0) {
-          intakeFiles.push(...Array.from(e.target.files));
+          addIntakeFiles(e.target.files);
           renderIntakeFiles();
         }
         fileInput.value = ''; // reset

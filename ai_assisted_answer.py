@@ -13,12 +13,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
+from model_router import (
+    FAST_MODEL_ID,
+    PRO_MODEL_ID,
+    fallback_models,
+    is_approved_model,
+)
+
 
 OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODEL = "deepseek/deepseek-v4-flash"
+DEFAULT_MODEL = PRO_MODEL_ID
 DEFAULT_SECRET_PATH = Path(__file__).with_name(".secrets") / "openrouter.env"
 MAX_CONTEXT_CHARS = 32000
 MAX_COMPLETION_TOKENS = 5000
+MAX_QUESTION_CHARS = 100000
 DEFAULT_USD_TO_ILS_RATE = 3.058
 DEFAULT_USD_TO_ILS_RATE_DATE = "2026-07-28"
 
@@ -288,8 +296,8 @@ class OpenRouterProvider:
     ):
         if not api_key:
             raise ValueError("OpenRouter API key is required")
-        if not model:
-            raise ValueError("OpenRouter model is required")
+        if not is_approved_model(model):
+            raise ValueError("OpenRouter model is not approved")
         self._api_key = api_key
         self.model = model
         self._post_json = post_json
@@ -305,6 +313,8 @@ class OpenRouterProvider:
     ) -> AiGeneration:
         token_limit = min(max(1, int(max_completion_tokens)), MAX_COMPLETION_TOKENS)
         selected_model = model or self.model
+        if not is_approved_model(selected_model):
+            raise AiProviderError("model_not_approved", "model")
         body = self._post_json(
             url=OPENROUTER_ENDPOINT,
             headers={
@@ -323,6 +333,8 @@ class OpenRouterProvider:
                 "provider": {
                     "data_collection": "deny",
                     "allow_fallbacks": True,
+                    "require_parameters": True,
+                    "zdr": True,
                 },
             },
             timeout=self.timeout_seconds,
@@ -464,9 +476,11 @@ def _generate_with_model_fallback(
     max_completion_tokens: int,
     primary_model: str,
 ) -> tuple[AiGeneration, bool]:
-    models = [primary_model]
-    # We used to fallback from pro to flash, now we just rely on OpenRouter's fallback mechanisms
-    # by allowing them in the API request ("allow_fallbacks": True).
+    try:
+        models = list(fallback_models(primary_model))
+    except ValueError:
+        # Test and alternate provider implementations may expose their own model.
+        models = [primary_model]
     last_error: Exception | None = None
     for index, model in enumerate(models):
         try:
@@ -589,7 +603,7 @@ class AiAssistedAnswerService:
             "הודעות אחרונות בשיחה:\n"
             f"{recent_history or 'אין עדיין היסטוריה.'}\n\n"
             "שאלת המשתמש:\n"
-            f"{_clip(question, 1500)}\n\n"
+            f"{_clip(question, MAX_QUESTION_CHARS)}\n\n"
             f"{decision_guidance}\n\n"
             "הקשר קנוני מצומצם מהרשת:\n"
             f"{context}\n\n"
@@ -626,7 +640,7 @@ class AiAssistedAnswerService:
         )
         review_prompt = (
             "שאלת המשתמש:\n"
-            f"{_clip(question, 1500)}\n\n"
+            f"{_clip(question, MAX_QUESTION_CHARS)}\n\n"
             f"{decision_guidance}\n\n"
             "סיכום והודעות קודמות:\n"
             f"{_clip(conversation_summary, 4000) or 'אין עדיין סיכום.'}\n"
@@ -774,6 +788,8 @@ def build_ai_service_from_environment(
 
     if not _usable_key(api_key):
         return AiAssistedAnswerService()
+    if not is_approved_model(model):
+        return AiAssistedAnswerService()
     return AiAssistedAnswerService(
-        OpenRouterProvider(api_key=api_key, model=model or DEFAULT_MODEL)
+        OpenRouterProvider(api_key=api_key, model=model)
     )

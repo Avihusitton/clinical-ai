@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Small local-only store for workspace patients, conversations, and messages."""
+"""Workspace storage kept separate from the canonical knowledge graph."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+MAX_MESSAGE_CHARS = 100000
 
 
 class ConversationNotFound(KeyError):
@@ -300,7 +303,7 @@ class LocalConversationStore:
         clean_content = str(content or "").strip()
         if not clean_content:
             raise ValueError("content is required")
-        if len(clean_content) > 12000:
+        if len(clean_content) > MAX_MESSAGE_CHARS:
             raise ValueError("content is too long")
         with self._lock:
             payload = self._read()
@@ -369,13 +372,12 @@ class LocalConversationStore:
             return deepcopy(conversation)
 
 
-from neo4j import GraphDatabase
-import threading
-import json
-import uuid
-
 class Neo4jConversationStore(LocalConversationStore):
     def __init__(self, uri: str, username: str, password: str, database: str | None = None):
+        try:
+            from neo4j import GraphDatabase
+        except ImportError as exc:
+            raise RuntimeError("Neo4j workspace dependency is unavailable") from exc
         self._driver = GraphDatabase.driver(uri, auth=(username, password))
         self._database = database
         self._lock = threading.RLock()

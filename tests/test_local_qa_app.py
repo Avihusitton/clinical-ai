@@ -1,9 +1,22 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from local_qa_app import _parse_neo4j_env_lines, handle_ask, render_app_html
+from conversation_store import LocalConversationStore
+from local_qa_app import (
+    RequestRateLimiter,
+    _parse_neo4j_env_lines,
+    _valid_uploaded_file,
+    _validated_access_token,
+    build_workspace_store,
+    handle_ask,
+    render_app_html,
+)
 
 
 class FakeRetriever:
@@ -163,6 +176,42 @@ class LocalQaAppTests(unittest.TestCase):
             retriever.questions[-1],
         )
 
+    def test_non_allowlisted_ai_model_is_rejected_before_retrieval(self):
+        retriever = FakeRetriever()
+
+        status, body = handle_ask(
+            retriever,
+            {
+                "question": "method question",
+                "confirmed_no_patient_data": True,
+                "use_ai": True,
+                "ai_model": "unknown/free-model",
+            },
+            ai_service=FakeAiService(),
+        )
+
+        self.assertEqual(400, status)
+        self.assertEqual("model_not_approved", body["status"])
+        self.assertEqual([], retriever.questions)
+
+    def test_100k_question_reaches_retrieval_without_hidden_5k_truncation(self):
+        retriever = FakeRetriever()
+        question = "x" * 100000
+
+        status, _body = handle_ask(
+            retriever,
+            {
+                "question": question,
+                "confirmed_no_patient_data": True,
+                "use_ai": True,
+                "ai_model": "deepseek/deepseek-v4-pro",
+            },
+            ai_service=FakeAiService(),
+        )
+
+        self.assertEqual(200, status)
+        self.assertEqual(question, retriever.questions[-1])
+
     def test_html_is_fully_local_rtl_and_right_aligned(self):
         html = render_app_html()
 
@@ -171,7 +220,7 @@ class LocalQaAppTests(unittest.TestCase):
         self.assertIn('id="confirmNoPatientData"', html)
         self.assertIn('id="useAi"', html)
         self.assertIn('id="aiModel"', html)
-        self.assertIn("deepseek/deepseek-v4-pro", html)
+        self.assertIn("/api/models", html)
         self.assertIn('id="therapistSelect"', html)
         self.assertIn('id="patientList"', html)
         self.assertIn('id="messageTimeline"', html)
@@ -181,6 +230,9 @@ class LocalQaAppTests(unittest.TestCase):
         self.assertIn("₪", html)
         self.assertIn("זמן הפקה", html)
         self.assertIn("עבר בקרת איכות", html)
+        self.assertIn("const maxIntakeFiles = 10", html)
+        self.assertIn("const maxIntakeFileBytes = 20 * 1024 * 1024", html)
+        self.assertIn("const maxIntakeTotalBytes = 24 * 1024 * 1024", html)
         self.assertNotIn("הקשר מוסגר", html)
         self.assertNotIn("https://", html)
         self.assertNotIn("http://", html)
@@ -198,6 +250,66 @@ class LocalQaAppTests(unittest.TestCase):
             {"NEO4J_USER": "neo4j", "NEO4J_PASSWORD": "local-password"},
             settings,
         )
+
+    def test_non_loopback_binding_requires_a_strong_access_token(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                _validated_access_token("0.0.0.0")
+            self.assertEqual("", _validated_access_token("127.0.0.1"))
+
+        with patch.dict(
+            os.environ,
+            {"CLINICAL_AI_ACCESS_TOKEN": "a" * 24},
+            clear=True,
+        ):
+            self.assertEqual("a" * 24, _validated_access_token("0.0.0.0"))
+
+    def test_workspace_defaults_to_local_even_when_knowledge_neo4j_is_configured(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "workspace.json"
+            with patch.dict(
+                os.environ,
+                {
+                    "NEO4J_URI": "neo4j+s://knowledge.example",
+                    "NEO4J_DATABASE": "neo4j",
+                    "CLINICAL_AI_WORKSPACE_PATH": str(path),
+                },
+                clear=True,
+            ):
+                store = build_workspace_store()
+
+        self.assertIsInstance(store, LocalConversationStore)
+
+    def test_workspace_neo4j_cannot_reuse_the_knowledge_database(self):
+        with patch.dict(
+            os.environ,
+            {
+                "CLINICAL_AI_WORKSPACE_BACKEND": "neo4j",
+                "CLINICAL_AI_WORKSPACE_NEO4J_URI": "neo4j+s://same.example",
+                "CLINICAL_AI_WORKSPACE_NEO4J_USER": "workspace-user",
+                "CLINICAL_AI_WORKSPACE_NEO4J_PASSWORD": "workspace-password",
+                "CLINICAL_AI_WORKSPACE_NEO4J_DATABASE": "neo4j",
+                "NEO4J_URI": "neo4j+s://same.example",
+                "NEO4J_DATABASE": "neo4j",
+            },
+            clear=True,
+        ):
+            with self.assertRaises(RuntimeError):
+                build_workspace_store()
+
+    def test_rate_limiter_blocks_after_the_configured_limit(self):
+        limiter = RequestRateLimiter(limit=2, window_seconds=60)
+
+        self.assertTrue(limiter.allow("client", now=1))
+        self.assertTrue(limiter.allow("client", now=2))
+        self.assertFalse(limiter.allow("client", now=3))
+        self.assertTrue(limiter.allow("client", now=62))
+
+    def test_upload_signature_validation_blocks_disguised_files(self):
+        self.assertTrue(_valid_uploaded_file("document.pdf", b"%PDF-1.7\n"))
+        self.assertTrue(_valid_uploaded_file("notes.txt", "safe text".encode("utf-8")))
+        self.assertFalse(_valid_uploaded_file("malware.pdf", b"MZ executable"))
+        self.assertFalse(_valid_uploaded_file("archive.exe", b"MZ executable"))
 
 
 if __name__ == "__main__":
