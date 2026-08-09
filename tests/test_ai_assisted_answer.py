@@ -114,6 +114,12 @@ class CodedFailingProvider(FakeProvider):
         raise AiProviderError("http_401", "authentication")
 
 
+class RateLimitedProvider(FakeProvider):
+    def generate(self, **kwargs):
+        self.calls.append(kwargs)
+        raise AiProviderError("http_429", "rate_limit")
+
+
 class MetadataProvider(FakeProvider):
     def generate(self, **kwargs):
         self.calls.append(kwargs)
@@ -181,6 +187,18 @@ class AiAssistedAnswerTests(unittest.TestCase):
 
         self.assertEqual("http_401", result["ai_error_code"])
         self.assertEqual("authentication", result["ai_error_category"])
+
+    def test_rate_limit_fails_closed_without_flash_retry(self):
+        provider = RateLimitedProvider()
+
+        result = AiAssistedAnswerService(provider).enhance(
+            "What is the concept?", grounded_result(),
+            requested_model="deepseek/deepseek-v4-pro",
+        )
+
+        self.assertEqual("unavailable", result["ai_status"])
+        self.assertEqual("rate_limit", result["ai_error_category"])
+        self.assertEqual(1, len(provider.calls))
 
     def test_openrouter_request_uses_current_token_limit_and_privacy_routing(self):
         captured = {}

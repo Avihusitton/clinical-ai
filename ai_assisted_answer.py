@@ -495,15 +495,11 @@ def _generate_with_model_fallback(
                 index > 0,
             )
         except AiProviderError as exc:
-            if exc.safe_category in {
-                "authentication",
-                "credits",
-                "data_policy",
-            }:
+            if exc.safe_category not in {"model", "connection"}:
                 raise
             last_error = exc
         except Exception as exc:
-            last_error = exc
+            raise
     if last_error is not None:
         raise last_error
     raise AiProviderError("generation_failed", "response")
