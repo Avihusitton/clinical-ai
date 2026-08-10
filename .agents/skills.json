@@ -1,6 +1,7 @@
 {
   "entries": [
     { "path": "skills/streamlit-dial-gauge" },
-    { "path": "skills/clinical-ai-governor" }
+    { "path": "skills/clinical-ai-governor" },
+    { "path": "skills/clinical-ai-local-knowledge" }
   ]
 }

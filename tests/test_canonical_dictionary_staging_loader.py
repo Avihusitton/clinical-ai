@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import unittest
 from pathlib import Path
 
 from canonical_dictionary_staging_loader import (
     CONSTRAINTS,
+    ISOLATED_STAGING_DATABASE,
     StagingLoadBlocked,
+    execute_staging_load,
     inspect_execution_readiness,
     load_plan,
+    validate_isolated_local_target,
     validate_execution_gates,
     verify_runtime_target,
 )
@@ -117,6 +121,55 @@ class CanonicalDictionaryStagingLoaderTests(unittest.TestCase):
                 "source_document_id_unique",
             ],
         )
+
+    def test_isolated_target_requires_loopback(self) -> None:
+        with self.assertRaisesRegex(
+            StagingLoadBlocked,
+            "LOOPBACK_NEO4J_TARGET_REQUIRED",
+        ):
+            validate_isolated_local_target(
+                {
+                    "NEO4J_URI": "neo4j+ssc://example.invalid",
+                    "NEO4J_DATABASE": "clinical-api-staging",
+                },
+                "clinical-api-staging",
+            )
+
+    def test_isolated_target_requires_exact_database(self) -> None:
+        with self.assertRaisesRegex(
+            StagingLoadBlocked,
+            "EXPECTED_DATABASE_MISMATCH",
+        ):
+            validate_isolated_local_target(
+                {
+                    "NEO4J_URI": "bolt://127.0.0.1:7687",
+                    "NEO4J_DATABASE": "neo4j",
+                },
+                "clinical-api-staging",
+            )
+
+    def test_isolated_target_accepts_exact_local_database(self) -> None:
+        validate_isolated_local_target(
+            {
+                "NEO4J_URI": "bolt://127.0.0.1:7687",
+                "NEO4J_DATABASE": "clinical-api-staging",
+            },
+            "clinical-api-staging",
+        )
+
+    def test_staging_runtime_defaults_are_fail_closed(self) -> None:
+        execute_parameters = inspect.signature(
+            execute_staging_load
+        ).parameters
+        verify_parameters = inspect.signature(
+            verify_runtime_target
+        ).parameters
+        for parameters in (execute_parameters, verify_parameters):
+            self.assertEqual(
+                ISOLATED_STAGING_DATABASE,
+                parameters["expected_database"].default,
+            )
+            self.assertIs(True, parameters["require_empty_target"].default)
 
     def test_preview_blocks_runtime_connection(self) -> None:
         calls = []

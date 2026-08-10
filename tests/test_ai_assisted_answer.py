@@ -231,8 +231,8 @@ class AiAssistedAnswerTests(unittest.TestCase):
             "https://openrouter.ai/api/v1/chat/completions", captured["url"]
         )
         self.assertEqual("Bearer secret-value", captured["headers"]["Authorization"])
-        self.assertEqual(3000, captured["payload"]["max_completion_tokens"])
-        self.assertNotIn("max_tokens", captured["payload"])
+        self.assertEqual(3000, captured["payload"]["max_tokens"])
+        self.assertNotIn("max_completion_tokens", captured["payload"])
         self.assertEqual(
             "deny", captured["payload"]["provider"]["data_collection"]
         )

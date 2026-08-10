@@ -24,6 +24,7 @@ MAX_QUESTION_BYTES, MAX_REQUEST_BYTES = 100_000, 110_000
 _EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 _ISRAEL_PHONE = re.compile(r"(?<!\d)(?:\+972|00972|0)(?:[-\s]?\d){8,10}(?!\d)")
 _NINE_DIGIT_ID = re.compile(r"(?<!\d)\d{9}(?!\d)")
+_SAFE_ERROR_CODE = re.compile(r"[a-z0-9_]{1,64}")
 
 
 def _utc_now() -> datetime:
@@ -72,6 +73,15 @@ def _canonical_v4(value: str) -> str | None:
     except (ValueError, AttributeError, TypeError):
         return None
     return str(parsed) if parsed.version == 4 and str(parsed) == value else None
+
+
+class ExternalQueryRejected(RuntimeError):
+    """Carry one bounded machine-safe failure code across the worker boundary."""
+
+    def __init__(self, safe_code: str) -> None:
+        code = safe_code if _SAFE_ERROR_CODE.fullmatch(str(safe_code or "")) else "query_failed"
+        super().__init__(code)
+        self.safe_code = code
 
 
 class ExternalQueryService:
@@ -246,6 +256,12 @@ class ExternalQueryService:
                         continue
                     job.update(status="succeeded", answer=answer, result_metadata=metadata, completed_at=_as_iso(self.now()))
                     self._persist()
+            except ExternalQueryRejected as exc:
+                with self._lock:
+                    if self._stopped:
+                        continue
+                    job.update(status="failed", error_code=exc.safe_code, completed_at=_as_iso(self.now()))
+                    self._persist()
             except Exception:
                 with self._lock:
                     if self._stopped:
@@ -312,11 +328,28 @@ def production_query_runner(question: str) -> dict[str, Any]:
     try:
         status, body = _run_grounded_query(retriever, question, _build_external_ai_service())
         generation = body.get("generation") if isinstance(body, dict) else None
-        if (int(status) != HTTPStatus.OK or body.get("ai_status") != "answered"
-                or body.get("quality_reviewed") is not True or not body.get("answer_text")
-                or not isinstance(generation, dict) or generation.get("stages") != 2
-                or generation.get("model") not in {PRO_MODEL_ID, FAST_MODEL_ID}):
-            raise RuntimeError("local_query_rejected")
+        if int(status) != HTTPStatus.OK:
+            raise ExternalQueryRejected("local_query_rejected")
+        if body.get("ai_status") != "answered":
+            category_code = {
+                "authentication": "provider_authentication_failed",
+                "credits": "provider_credits_unavailable",
+                "data_policy": "provider_data_policy_unavailable",
+                "model": "provider_model_unavailable",
+                "rate_limit": "provider_rate_limited",
+                "connection": "provider_connection_failed",
+                "request": "provider_request_rejected",
+                "response": "provider_response_invalid",
+            }.get(str(body.get("ai_error_category") or ""))
+            raise ExternalQueryRejected(category_code or str(body.get("ai_error_code") or "ai_unavailable"))
+        if body.get("quality_reviewed") is not True:
+            raise ExternalQueryRejected("quality_review_failed")
+        if not body.get("answer_text"):
+            raise ExternalQueryRejected("empty_answer")
+        if not isinstance(generation, dict) or generation.get("stages") != 2:
+            raise ExternalQueryRejected("generation_contract_failed")
+        if generation.get("model") not in {PRO_MODEL_ID, FAST_MODEL_ID}:
+            raise ExternalQueryRejected("model_not_approved")
         return body
     finally:
         executor.driver.close()

@@ -13,6 +13,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 from external_query_api import (
+    ExternalQueryRejected,
     ExternalQueryService,
     _Handler,
     _is_loopback_uri,
@@ -120,6 +121,20 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual("service_stopped", record["error_code"])
         self.assertNotIn("answer", record)
 
+    def test_worker_persists_only_bounded_safe_failure_code(self):
+        self.service.close()
+
+        def rejected(_question):
+            raise ExternalQueryRejected("http_401")
+
+        self.service = ExternalQueryService(rejected, self.path, hash_key=TOKEN.encode())
+        _, job = self.service.submit("safe", str(uuid.uuid4()))
+        deadline = time.time() + 2
+        while self.service.get(job["query_id"])[1]["status"] != "failed" and time.time() < deadline:
+            time.sleep(.02)
+        self.assertEqual("http_401", self.service.get(job["query_id"])[1]["error_code"])
+        self.assertEqual("query_failed", ExternalQueryRejected("unsafe detail: secret").safe_code)
+
 
 class HandlerTests(unittest.TestCase):
     def setUp(self):
@@ -209,6 +224,27 @@ class ProductionRunnerTests(unittest.TestCase):
                     patch("external_query_api._build_external_retriever", return_value=(retriever, executor)), \
                     patch("external_query_api._build_external_ai_service", return_value=ai_service), \
                     patch("external_query_api._run_grounded_query", return_value=(200, invalid)):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(ExternalQueryRejected):
                     production_query_runner("safe")
             executor.driver.close.assert_called_once()
+
+    def test_production_runner_surfaces_only_safe_ai_error_code(self):
+        retriever, executor, ai_service = Mock(), Mock(), Mock()
+        unavailable = {"answer_text": "local", "ai_status": "unavailable", "ai_error_code": "http_402"}
+        with self.env(), patch("external_query_api.production_config_ready", return_value=True), \
+                patch("external_query_api._build_external_retriever", return_value=(retriever, executor)), \
+                patch("external_query_api._build_external_ai_service", return_value=ai_service), \
+                patch("external_query_api._run_grounded_query", return_value=(200, unavailable)):
+            with self.assertRaisesRegex(ExternalQueryRejected, "http_402"):
+                production_query_runner("safe")
+        executor.driver.close.assert_called_once()
+
+        executor = Mock()
+        unavailable["ai_error_category"] = "data_policy"
+        with self.env(), patch("external_query_api.production_config_ready", return_value=True), \
+                patch("external_query_api._build_external_retriever", return_value=(retriever, executor)), \
+                patch("external_query_api._build_external_ai_service", return_value=ai_service), \
+                patch("external_query_api._run_grounded_query", return_value=(200, unavailable)):
+            with self.assertRaisesRegex(ExternalQueryRejected, "provider_data_policy_unavailable"):
+                production_query_runner("safe")
+        executor.driver.close.assert_called_once()

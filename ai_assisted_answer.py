@@ -329,7 +329,7 @@ class OpenRouterProvider:
                     {"role": "user", "content": user_prompt},
                 ],
                 "temperature": 0.2,
-                "max_completion_tokens": token_limit,
+                "max_tokens": token_limit,
                 "provider": {
                     "data_collection": "deny",
                     "allow_fallbacks": True,

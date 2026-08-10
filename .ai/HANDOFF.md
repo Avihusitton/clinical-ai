@@ -19,3 +19,24 @@
 This handoff supersedes no application authority. The 2026-07-28 `SYSTEM_HANDOFF.md` remains preserved as a scoped historical/domain record.
 <!-- END MANAGED: AGENT-GOVERNANCE PHASE-2B CLINICAL-AI -->
 
+<div dir="rtl" align="right">
+
+## מסירת יישום — API חיצוני וידע מקומי, 2026-08-10
+
+- ענף העבודה: `codex/stabilize-routing-security`.
+- ה־API הסינתטי החיצוני, Neo4j המקומי בקריאה בלבד, Cloudflare Access/Tunnel ומשימת Windows עברו בדיקות קבלה.
+- פיילוט DeepSeek V4 Pro הושלם בשני שלבים עם idempotency תקין; תקרת המפתח הייעודי אומתה כ־$20.
+- מסלול מקומי נפרד מאפשר ל־Codex או Gemini לאחזר ראיות D4 בלי OpenRouter ולנסח תוכן שיווקי באמצעות מודל הסוכן עצמו.
+- 92 בדיקות עברו; ה־ledger אינו מכיל שאלה, תשובה או סוד.
+- אין מידע על מטופלים, אין כתיבה ל־Neo4j ייצור, אין שינוי בקבצים מוגנים ואין push.
+- `server_log.txt` הוא שינוי מקומי בלתי קשור ואסור לכלול אותו ב־commit.
+
+מסמכי ההמשך המחייבים:
+
+- `docs/orchestration/EXTERNAL_CONNECTIVITY_HANDOFF.md`
+- `docs/orchestration/LOCAL_AGENT_MARKETING_HANDOFF.md`
+- `.agents/skills/clinical-ai-local-knowledge/SKILL.md`
+
+לפני העברת קוד יש להשלים commit מקומי נפרד רק לאחר הרשאת Git מפורשת של הבעלים; push דורש הרשאה נוספת ונפרדת.
+
+</div>

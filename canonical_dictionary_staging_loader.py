@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import urlparse
 
 from dictionary_release_acceptance import (
     CANONICAL_MANIFEST_STATUSES,
@@ -20,6 +22,7 @@ from neo4j_target_static_audit import _read_env, audit_target_values
 
 LABEL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 RELATION_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
+ISOLATED_STAGING_DATABASE = "clinical-api-staging"
 KNOWN_PLAN_LABELS = {
     "DictionaryEntity",
     "GlossaryEntry",
@@ -53,6 +56,46 @@ CONSTRAINTS = [
 
 class StagingLoadBlocked(RuntimeError):
     """Raised when a staging execution gate or invariant fails."""
+
+
+def _resolve_env_values(
+    env_path: Path | None,
+    supplied: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Read target settings without ever including their values in reports."""
+    if supplied is not None:
+        return {str(key): str(value) for key, value in supplied.items()}
+    if env_path is None:
+        keys = (
+            "NEO4J_URI",
+            "NEO4J_USER",
+            "NEO4J_USERNAME",
+            "NEO4J_PASSWORD",
+            "NEO4J_DATABASE",
+            "NEO4J_ENVIRONMENT",
+        )
+        return {key: os.environ.get(key, "") for key in keys}
+    return _read_env(Path(env_path).resolve())
+
+
+def validate_isolated_local_target(
+    values: Mapping[str, str],
+    expected_database: str = ISOLATED_STAGING_DATABASE,
+) -> None:
+    """Fail closed unless a direct loopback URI and exact database are used."""
+    uri = str(values.get("NEO4J_URI", ""))
+    parsed = urlparse(uri)
+    if parsed.scheme not in {"bolt", "neo4j"} or parsed.hostname not in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
+        raise StagingLoadBlocked("LOOPBACK_NEO4J_TARGET_REQUIRED")
+    database = str(values.get("NEO4J_DATABASE", ""))
+    if not database:
+        raise StagingLoadBlocked("EXPLICIT_DATABASE_REQUIRED")
+    if database != expected_database:
+        raise StagingLoadBlocked("EXPECTED_DATABASE_MISMATCH")
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -476,20 +519,25 @@ def _post_load_validation(
 def execute_staging_load(
     plan_dir: Path,
     preflight_summary_path: Path,
-    env_path: Path,
+    env_path: Path | None,
     evidence_dir: Path,
     batch_size: int = 250,
+    *,
+    env_values: Mapping[str, str] | None = None,
+    expected_database: str = ISOLATED_STAGING_DATABASE,
+    require_empty_target: bool = True,
 ) -> dict[str, Any]:
     """Execute a canonical load only after all non-production gates pass."""
     if batch_size < 1:
         raise StagingLoadBlocked("batch_size_must_be_positive")
     plan = load_plan(plan_dir)
     preflight = _read_json(Path(preflight_summary_path).resolve())
-    env_values = _read_env(Path(env_path).resolve())
-    target_audit = audit_target_values(env_values)
+    resolved_env = _resolve_env_values(env_path, env_values)
+    target_audit = audit_target_values(resolved_env)
     gates = validate_execution_gates(plan, preflight, target_audit)
     if not gates["eligible_for_staging_execution"]:
         raise StagingLoadBlocked(";".join(gates["blockers"]))
+    validate_isolated_local_target(resolved_env, expected_database)
 
     batch_id = (
         "DICTBATCH-"
@@ -506,12 +554,12 @@ def execute_staging_load(
 
     from neo4j import GraphDatabase
 
-    uri = env_values["NEO4J_URI"]
-    user = env_values.get("NEO4J_USER") or env_values.get(
+    uri = resolved_env["NEO4J_URI"]
+    user = resolved_env.get("NEO4J_USER") or resolved_env.get(
         "NEO4J_USERNAME"
     )
-    password = env_values["NEO4J_PASSWORD"]
-    database = env_values.get("NEO4J_DATABASE") or None
+    password = resolved_env["NEO4J_PASSWORD"]
+    database = resolved_env.get("NEO4J_DATABASE") or None
     driver = GraphDatabase.driver(uri, auth=(user, password))
     session_kwargs = {"database": database} if database else {}
     try:
@@ -519,12 +567,23 @@ def execute_staging_load(
             server_row = session.run(
                 "MATCH (n) RETURN count(n) AS node_count"
             ).single()
+            relationship_row = session.run(
+                "MATCH ()-[r]->() RETURN count(r) AS relationship_count"
+            ).single()
+            if require_empty_target and (
+                int(server_row["node_count"]) != 0
+                or int(relationship_row["relationship_count"]) != 0
+            ):
+                raise StagingLoadBlocked("EMPTY_TARGET_REQUIRED")
             snapshot = _snapshot(session, plan, batch_id)
             snapshot["target_runtime_verification"] = {
                 "status": "PASS_READONLY_NONPRODUCTION_TARGET_REACHABLE",
                 "database_configured": bool(database),
                 "preload_total_node_count": int(
                     server_row["node_count"]
+                ),
+                "preload_total_relationship_count": int(
+                    relationship_row["relationship_count"]
                 ),
                 "secrets_emitted": False,
             }
@@ -650,9 +709,12 @@ def _restore_relationships(
 
 def rollback_staging_load(
     snapshot_path: Path,
-    env_path: Path,
+    env_path: Path | None,
     evidence_dir: Path,
     batch_size: int = 250,
+    *,
+    env_values: Mapping[str, str] | None = None,
+    expected_database: str = ISOLATED_STAGING_DATABASE,
 ) -> dict[str, Any]:
     """Restore touched data from a preload snapshot by exact batch scope."""
     if batch_size < 1:
@@ -661,8 +723,9 @@ def rollback_staging_load(
     snapshot = _read_json(snapshot_path)
     if snapshot.get("status") != "PRELOAD_SNAPSHOT_COMPLETE":
         raise StagingLoadBlocked("invalid_preload_snapshot_status")
-    env_values = _read_env(Path(env_path).resolve())
-    target_audit = audit_target_values(env_values)
+    resolved_env = _resolve_env_values(env_path, env_values)
+    validate_isolated_local_target(resolved_env, expected_database)
+    target_audit = audit_target_values(resolved_env)
     if target_audit.get("status") != (
         "PASS_STATIC_CONFIG_READY_FOR_READONLY_TARGET_VERIFICATION"
     ):
@@ -686,12 +749,12 @@ def rollback_staging_load(
 
     from neo4j import GraphDatabase
 
-    uri = env_values["NEO4J_URI"]
-    user = env_values.get("NEO4J_USER") or env_values.get(
+    uri = resolved_env["NEO4J_URI"]
+    user = resolved_env.get("NEO4J_USER") or resolved_env.get(
         "NEO4J_USERNAME"
     )
-    password = env_values["NEO4J_PASSWORD"]
-    database = env_values.get("NEO4J_DATABASE") or None
+    password = resolved_env["NEO4J_PASSWORD"]
+    database = resolved_env.get("NEO4J_DATABASE") or None
     driver = GraphDatabase.driver(uri, auth=(user, password))
     session_kwargs = {"database": database} if database else {}
     try:
@@ -779,15 +842,19 @@ def rollback_staging_load(
 def inspect_execution_readiness(
     plan_dir: Path,
     preflight_summary_path: Path,
-    env_path: Path,
+    env_path: Path | None,
+    *,
+    env_values: Mapping[str, str] | None = None,
+    expected_database: str = ISOLATED_STAGING_DATABASE,
 ) -> dict[str, Any]:
     """Inspect every local execution gate without importing Neo4j."""
     plan = load_plan(plan_dir)
     preflight = _read_json(Path(preflight_summary_path).resolve())
-    target_audit = audit_target_values(
-        _read_env(Path(env_path).resolve())
-    )
+    resolved_env = _resolve_env_values(env_path, env_values)
+    target_audit = audit_target_values(resolved_env)
     gates = validate_execution_gates(plan, preflight, target_audit)
+    if gates["eligible_for_staging_execution"]:
+        validate_isolated_local_target(resolved_env, expected_database)
     return {
         **gates,
         "source_plan_id": plan["manifest"]["plan_id"],
@@ -803,30 +870,35 @@ def inspect_execution_readiness(
 def verify_runtime_target(
     plan_dir: Path,
     preflight_summary_path: Path,
-    env_path: Path,
+    env_path: Path | None,
     evidence_path: Path,
     driver_factory: Callable[..., Any] | None = None,
+    *,
+    env_values: Mapping[str, str] | None = None,
+    expected_database: str = ISOLATED_STAGING_DATABASE,
+    require_empty_target: bool = True,
 ) -> dict[str, Any]:
     """Verify the gated staging endpoint using read-only queries only."""
     plan = load_plan(plan_dir)
     preflight = _read_json(Path(preflight_summary_path).resolve())
-    env_values = _read_env(Path(env_path).resolve())
-    target_audit = audit_target_values(env_values)
+    resolved_env = _resolve_env_values(env_path, env_values)
+    target_audit = audit_target_values(resolved_env)
     gates = validate_execution_gates(plan, preflight, target_audit)
     if not gates["eligible_for_staging_execution"]:
         raise StagingLoadBlocked(";".join(gates["blockers"]))
+    validate_isolated_local_target(resolved_env, expected_database)
 
     if driver_factory is None:
         from neo4j import GraphDatabase
 
         driver_factory = GraphDatabase.driver
 
-    uri = env_values["NEO4J_URI"]
-    user = env_values.get("NEO4J_USER") or env_values.get(
+    uri = resolved_env["NEO4J_URI"]
+    user = resolved_env.get("NEO4J_USER") or resolved_env.get(
         "NEO4J_USERNAME"
     )
-    password = env_values["NEO4J_PASSWORD"]
-    database = env_values.get("NEO4J_DATABASE") or None
+    password = resolved_env["NEO4J_PASSWORD"]
+    database = resolved_env.get("NEO4J_DATABASE") or None
     driver = driver_factory(uri, auth=(user, password))
     session_kwargs = {"database": database} if database else {}
     try:
@@ -877,6 +949,11 @@ def verify_runtime_target(
     }
     if not report["configured_database_matches_runtime"]:
         raise StagingLoadBlocked("CONFIGURED_DATABASE_RUNTIME_MISMATCH")
+    if require_empty_target and (
+        report["current_node_count"] != 0
+        or report["current_relationship_count"] != 0
+    ):
+        raise StagingLoadBlocked("EMPTY_TARGET_REQUIRED")
 
     evidence_path = Path(evidence_path).resolve()
     evidence_path.parent.mkdir(parents=True, exist_ok=True)
@@ -896,6 +973,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
     )
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
+    parser.add_argument(
+        "--process-environment",
+        action="store_true",
+        help="Read Neo4j settings only from the current process environment.",
+    )
     parser.add_argument(
         "--evidence-dir",
         type=Path,
@@ -943,33 +1025,40 @@ def main(argv: list[str] | None = None) -> int:
             raise StagingLoadBlocked(
                 "execute_verify_and_rollback_are_mutually_exclusive"
             )
+        env_path = None if args.process_environment else args.env_file
         if args.rollback_snapshot:
             report = rollback_staging_load(
                 args.rollback_snapshot,
-                args.env_file,
+                env_path,
                 args.evidence_dir,
                 args.batch_size,
+                expected_database=ISOLATED_STAGING_DATABASE,
             )
         elif args.execute_staging:
             report = execute_staging_load(
                 args.plan_dir,
                 args.preflight_summary,
-                args.env_file,
+                env_path,
                 args.evidence_dir,
                 args.batch_size,
+                expected_database=ISOLATED_STAGING_DATABASE,
+                require_empty_target=True,
             )
         elif args.verify_target_runtime:
             report = verify_runtime_target(
                 args.plan_dir,
                 args.preflight_summary,
-                args.env_file,
+                env_path,
                 args.runtime_evidence,
+                expected_database=ISOLATED_STAGING_DATABASE,
+                require_empty_target=True,
             )
         else:
             report = inspect_execution_readiness(
                 args.plan_dir,
                 args.preflight_summary,
-                args.env_file,
+                env_path,
+                expected_database=ISOLATED_STAGING_DATABASE,
             )
     except StagingLoadBlocked as error:
         print(

@@ -27,6 +27,18 @@ class LocalStartupContractTests(unittest.TestCase):
         self.assertIn("local_qa.pid", launcher)
         self.assertIn("runtime_status.json", launcher)
 
+    def test_external_api_launcher_loads_only_allowlisted_user_settings(self):
+        launcher = (ROOT / "start_external_query_api.ps1").read_text(encoding="utf-8")
+
+        self.assertIn('[Environment]::GetEnvironmentVariable($name, "User")', launcher)
+        self.assertIn('[Environment]::SetEnvironmentVariable($name, $userValue, "Process")', launcher)
+        self.assertIn('"CLINICAL_AI_EXTERNAL_NEO4J_READ_ONLY_CONFIRMED"', launcher)
+        self.assertIn('"CLINICAL_AI_PYTHON"', launcher)
+        self.assertIn('"CLINICAL_AI_MODEL"', launcher)
+        self.assertIn('deepseek/deepseek-v4-pro', launcher)
+        self.assertNotIn("Get-Command python", launcher)
+        self.assertNotIn("Write-Host $userValue", launcher)
+
 
 if __name__ == "__main__":
     unittest.main()
